@@ -1,0 +1,23 @@
+supplier_id,name,country,address,website,spend,currency,spend_year,employees,isic,cik
+S001,Halliburton Company,US,"3000 N Sam Houston Pkwy E, Houston, TX 77032",halliburton.com,48500000,USD,2025,,0910
+S002,Schlumberger,US,,slb.com,62000000,USD,2025,,0910,0000087347
+S003,Baker Hughes,US,,bakerhughes.com,27300000,USD,2025,,2824
+S004,NOV Inc.,US,,nov.com,15800000,USD,2025,,2824
+S005,TechnipFMC plc,GB,,technipfmc.com,21000000,USD,2025,,2824
+S006,Weatherford International,IE,,weatherford.com,9400000,USD,2025,,0910
+S007,Transocean Ltd,CH,,deepwater.com,88000000,USD,2025,,0910
+S008,Valaris Limited,BM,,valaris.com,54000000,USD,2025,,0910
+S009,Nabors Industries,BM,,nabors.com,12600000,USD,2025,,0910
+S010,Helmerich & Payne,US,,helmerichpayne.com,19700000,USD,2025,,0910
+S011,Patterson-UTI Energy,US,,patenergy.com,14200000,USD,2025,,0910
+S012,Kinder Morgan Inc,US,,kindermorgan.com,7300000,USD,2025,,4930
+S013,Williams Companies,US,,williams.com,5100000,USD,2025,,4930
+S014,Tenaris S.A.,LU,,tenaris.com,33500000,USD,2025,,2410,0001190723
+S015,Vallourec,FR,,vallourec.com,11800000,EUR,2025,,2410
+S016,John Wood Group PLC,GB,"Sir Ian Wood House, Aberdeen",woodplc.com,6200000,GBP,2025,,7110
+S017,Petrofac Limited,JE,,petrofac.com,4100000,GBP,2025,,0910
+S018,Hunting PLC,GB,,huntingplc.com,2300000,GBP,2025,,2824
+S019,Aker Solutions ASA,NO,,akersolutions.com,95000000,NOK,2025,,7110
+S020,Subsea 7 S.A.,LU,,subsea7.com,18000000,USD,2025,,0910
+S021,Archrock Inc,US,,archrock.com,3900000,USD,2025,,0910
+S022,Enerflex Ltd,CA,,enerflex.com,5200000,CAD,2025,,2824

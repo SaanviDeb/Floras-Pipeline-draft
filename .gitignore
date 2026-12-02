@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+data/.cache/
+supplier_emissions.db*
+supplier_emissions_backup/
+supplier_emissions_results.csv
+.env
+.DS_Store

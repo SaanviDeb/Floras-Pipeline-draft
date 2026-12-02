@@ -1,0 +1,195 @@
+import csv
+import logging
+from datetime import datetime, timedelta, timezone
+
+from .attribution import SpendAttributor
+from .classification import Crosswalk, IndustryClassifier, intensity_tier, size_tier
+from .estimation import (FacilityEmissionsSource, FMCSATruckingEstimator, GEMPowerPlantEstimator,
+                         PeerMedianEstimator, ReportedEmissionsSource, RevenueBasedEstimator,
+                         SbtiDashboard, combine_facility_estimates)
+from .financials import FinancialsResolver
+from .http_utils import HttpClient
+from .llm import LLM
+from .models import Attribution, SupplierResult, Tier
+from .reference import ReferenceData
+from .resolution import CompaniesHouseClient, EntityResolver, GleifClient, OpenCorporatesClient, SecClient
+from .store import ResultStore
+
+log = logging.getLogger(__name__)
+UNRESOLVED_MATCH_CONF = 0.3
+
+
+SPEND_ONLY_CONF = 0.45
+
+
+def data_quality_tier(r) -> str:
+    e, a = r.estimate, r.attribution
+    if not e:
+        return "D" if a and a.attributed_t is not None else "none"
+    if e.tier == Tier.T1:
+        return "A" if e.verified and e.coverage == "full" else "B"
+    if e.tier == Tier.T2:
+        return "B" if e.verified else "C"
+    if e.tier == Tier.T3:
+        return "D" if r.financials.revenue_is_estimated else "C"
+    return "E"
+
+
+def overall_confidence(r) -> float:
+    """Every step inherits upstream error, so confidences multiply."""
+    match = r.entity.match_confidence if r.entity else UNRESOLVED_MATCH_CONF
+    a = r.attribution
+    if r.estimate:
+        method = r.estimate.method_confidence
+        uses_sector = r.estimate.tier in (Tier.T3, Tier.T4)
+    elif a and a.attributed_t is not None:
+        method, uses_sector = SPEND_ONLY_CONF, True   # pure spend x sector factor
+    else:
+        return 0.0
+    ind = (r.industry.confidence if r.industry else 0.0) if uses_sector else 1.0
+    attr = a.confidence if a else 1.0
+    return round(match * ind * method * attr, 3)
+
+class Pipeline:
+    def __init__(self, cfg):
+        d = cfg.data_dir
+        self.cfg = cfg
+        self.http = HttpClient(d / ".cache", cfg.sec_user_agent)
+        self.llm = LLM(cfg.anthropic_api_key, cfg.llm_model)
+        self.gleif, self.sec = GleifClient(self.http), SecClient(self.http)
+        self.ch = CompaniesHouseClient(self.http, cfg.companies_house_key) if cfg.companies_house_key else None
+        self.oc = OpenCorporatesClient(self.http, cfg.opencorporates_token) if cfg.opencorporates_token else None
+        sources = [s for s in (self.gleif, self.sec, self.ch, self.oc) if s]
+        self.resolver = EntityResolver(sources, self.gleif, self.sec, self.ch, self.llm, cfg)
+        self.classifier = IndustryClassifier(Crosswalk(d), self.llm, self.http)
+        self.ref = ReferenceData(d)
+        self.financials = FinancialsResolver(self.sec, self.ref, cfg, d)
+
+        self.reported = ReportedEmissionsSource(d / "reported" / "corporate_emissions.csv")
+        self.sbti = SbtiDashboard(d / "reported" / "sbti_targets.csv")
+        f, a = d / "facilities", d / "activity"
+        self.t1_facilities = [
+            FacilityEmissionsSource(f / "epa_ghgrp.csv", Tier.T1, "epa_ghgrp", True, 0.80),
+            FacilityEmissionsSource(f / "eu_ets.csv", Tier.T1, "eu_ets", True, 0.80),
+            FacilityEmissionsSource(f / "canada_ghgrp.csv", Tier.T1, "canada_ghgrp", True, 0.80),
+        ]
+        self.tier2 = [
+            FacilityEmissionsSource(f / "climate_trace.csv", Tier.T2, "climate_trace", False, 0.65),
+            FacilityEmissionsSource(f / "eu_mrv.csv", Tier.T2, "eu_mrv", True, 0.70),
+            GEMPowerPlantEstimator(a / "gem_plants.csv"),
+            FMCSATruckingEstimator(a / "fmcsa_census.csv", self.ref, cfg),
+        ]
+        self.tier3 = RevenueBasedEstimator(self.ref, cfg)
+        self.tier4 = PeerMedianEstimator(cfg, d / "peers" / "peer_seed.csv")
+        self.attributor = SpendAttributor(cfg, self.http, self.ref, self.sec, self.tier3, d)
+        self.store = ResultStore(cfg.db_path)
+
+    # ---------------------------------------------------------- orchestration
+
+    def run(self, suppliers):
+        results = []
+        for s in suppliers:
+            try:
+                results.append(self.process(s))
+            except Exception as ex:
+                log.exception("failed on %s", s.raw_name)
+                r = SupplierResult(supplier=s)
+                r.log.append(f"error: {ex}")
+                results.append(r)
+        # Tier 4 needs the full peer set, so it runs after every supplier has tried Tiers 1-3.
+        ids = {r.supplier.supplier_id for r in results}
+        self.tier4.set_peers(self.store.peer_rows(ids), results)
+        for r in results:
+            if r.estimate is None:
+                r.estimate = self.tier4.estimate(r)
+            self._finalize(r)
+            self.store.upsert(r)
+        return results
+
+    def process(self, s) -> SupplierResult:
+        r = SupplierResult(supplier=s)
+        ent = self.resolver.resolve(s)
+        if ent and ent.accepted:
+            r.entity = ent
+        else:
+            r.log.append("UNRESOLVED: needs manual review" +
+                         (f"; top candidates: {ent.alternates[:3]} best={ent.legal_name}" if ent else ""))
+        r.tags.country = ((r.entity.country if r.entity else None) or s.country or "").upper() or None
+        r.industry = self.classifier.classify(r.entity, s)
+        r.financials = self.financials.resolve(r)
+        r.tags.size_tier, r.tags.size_basis = size_tier(r.financials.revenue_usd, r.financials.employees)
+        r.tags.intensity_tier = intensity_tier(r.industry.isic if r.industry else None)
+        r.sbti = self.sbti.lookup(r)
+        r.estimate = self._estimate(r)
+        return r
+
+    def _estimate(self, r):
+        est = self.reported.estimate(r)                                   # Tier 1: corporate disclosures
+        if est:
+            return est
+        est = combine_facility_estimates([s.estimate(r) for s in self.t1_facilities], Tier.T1)
+        if not est:                                                       # Tier 2: activity-based
+            t2 = [e for e in (s.estimate(r) for s in self.tier2) if e]
+            est = max(t2, key=lambda e: e.method_confidence) if t2 else None   # sources overlap: don't sum
+        t3 = self.tier3.estimate(r)
+        if est:
+            if t3 and est.coverage == "partial" and est.total_t < 0.25 * t3.total_t:
+                est.method_confidence *= 0.7
+                est.notes.append(f"Facility total is <25% of revenue-based cross-check "
+                                 f"({t3.total_t:,.0f} t); likely incomplete asset coverage")
+            return est
+        return t3                                                         # Tier 3 (or None -> Tier 4 later)
+
+    def _finalize(self, r):
+        a = self.attributor.attribute(r)
+        r.attribution = Attribution(**a)
+        r.tags.facility_countries = sorted({f["country"] for f in r.tags.facilities if f.get("country")})
+        r.tags.data_quality_tier = data_quality_tier(r)
+        r.overall_confidence = overall_confidence(r)
+        now = datetime.now(timezone.utc)
+        r.last_checked = now.isoformat()
+        key = r.estimate.tier.value if r.estimate else "none"
+        r.next_check = (now + timedelta(days=self.cfg.recheck_days[key])).isoformat()
+
+    def recheck(self):
+        """Run from cron/Airflow. Refresh Tier 1 source CSVs first (new CDP/CSRD cycles) so suppliers can upgrade."""
+        due = self.store.due(datetime.now(timezone.utc).isoformat())
+        log.info("%d suppliers due for re-check", len(due))
+        return self.run(due) if due else []
+
+    # ---------------------------------------------------------- output
+
+    @staticmethod
+    def flatten(r) -> dict:
+        e, ent, ind, a, f, t = r.estimate, r.entity, r.industry, r.attribution, r.financials, r.tags
+        nace = ind.nace if ind else None
+        return {
+            "supplier_id": r.supplier.supplier_id, "input_name": r.supplier.raw_name,
+            "legal_name": ent.legal_name if ent else "", "lei": ent.lei if ent else "",
+            "cik": ent.cik if ent else "", "uk_company_number": ent.uk_company_number if ent else "",
+            "ultimate_parent": ent.ultimate_parent_name if ent else "",
+            "match_confidence": ent.match_confidence if ent else "", "match_method": ent.match_method if ent else "",
+            "isic4": ind.isic if ind else "", "naics": ind.naics if ind else "",
+            "nace2": f"{nace[:2]}.{nace[2:]}" if nace and len(nace) > 2 else (nace or ""),
+            "industry_source": ind.source if ind else "", "industry_confidence": ind.confidence if ind else "",
+            "country": t.country or "", "facility_countries": ";".join(t.facility_countries),
+            "size_tier": t.size_tier, "intensity_tier": t.intensity_tier, "data_quality_tier": t.data_quality_tier,
+            "revenue_usd": f.revenue_usd, "revenue_source": f.revenue_source,
+            "tier": e.tier.value if e else ("spend_only" if a and a.attributed_t is not None else ""),
+            "year": e.year if e else "", "supplier_total_tco2e": round(e.total_t, 1) if e else "",
+            "spend_usd": a.spend_usd if a else "", "spend_source": a.spend_source if a else "",
+            "spend_modeled": a.is_modeled if a else "",
+            "attributed_tco2e": round(a.attributed_t, 2) if a and a.attributed_t is not None else "",
+            "overall_confidence": r.overall_confidence,
+            "sbti_near_term": (r.sbti or {}).get("near_term", ""),
+            "notes": " | ".join((e.notes if e else []) + (a.notes if a else []) + r.log),
+        }
+
+    def export_csv(self, results, path):
+        rows = [self.flatten(r) for r in results]
+        if not rows:
+            return
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
