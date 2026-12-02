@@ -1,1 +1,1 @@
-source,entity_name,lei,company_number,cik,country,year,scope1_t,scope2_location_t,scope2_market_t,scope3_t,verified,revenue_usd,url
+lei,entity_name,reporting_year,fiscal_year_end,scope1_tco2e,scope2_location_tco2e,scope2_market_tco2e,boundary,assurance,revenue,revenue_currency,source_doc,source_url,source_page,retrieved_date,notes

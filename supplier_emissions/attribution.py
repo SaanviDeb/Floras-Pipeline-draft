@@ -3,7 +3,7 @@ from .http_utils import html_to_text
 import re
 
 SPEND_CONF = {"client_ledger": 1.0, "usaspending": 0.8, "10k_customer_disclosure": 0.7,
-              "bill_of_lading": 0.6, "modeled_share": 0.3}
+              "bill_of_lading": 0.6, "none": 0.0}
 
 
 class SpendAttributor:
@@ -14,10 +14,12 @@ class SpendAttributor:
     def attribute(self, r):
         est, fin = r.estimate, r.financials
         spend, share, source, notes = self._spend(r)
-        if spend is not None and share is None and fin.revenue_usd:
-            share = min(1.0, spend / fin.revenue_usd)
-        if spend is None and share is not None and fin.revenue_usd:
-            spend = share * fin.revenue_usd
+        # Denominator must match the emissions' entity and year (T1 group rows carry group revenue).
+        rev = est.revenue_usd if est and est.revenue_usd else fin.revenue_usd
+        if spend is not None and share is None and rev:
+            share = min(1.0, spend / rev)
+        if spend is None and share is not None and rev:
+            spend = share * rev
         conf = SPEND_CONF[source]
         attributed = None
         if est and share is not None:
@@ -51,8 +53,7 @@ class SpendAttributor:
             v = self._bol_value(r)
             if v:
                 return v, None, "bill_of_lading", ["Declared import values; lower bound"]
-        share = cfg.modeled_client_share.get(r.tags.size_tier, cfg.modeled_client_share["unknown"])
-        return None, share, "modeled_share", [f"MODELED: assumed {share:.2%} client share of supplier output"]
+        return None, None, "none", ["No real spend data: not attributed"]
 
     def _usaspending(self, recipient, agency, year):
         body = {"filters": {"recipient_search_text": [recipient],

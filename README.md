@@ -12,8 +12,16 @@ attribution and confidence scoring.
 
 ## Data status
 - Entity matches, LEIs, CIKs, and SEC revenues come from live APIs and are real.
-- `data/factors/` contains ILLUSTRATIVE placeholder emission factors. tCO2e figures are NOT reportable
-  until `useeio.csv` and `exiobase.csv` are replaced with the real EPA USEEIO and EXIOBASE data.
+- `data/factors/useeio.csv` is real: EPA Supply Chain GHG Emission Factors v1.0 (DOI 10.23719/1517769),
+  2016_Detail_Commodity, with margins, kg CO2e per 2018 USD, AR4 GWPs. Built by `scripts/build_useeio.py`
+  from `data/raw/`. USEEIO is applied only to suppliers whose resolved entity has a US country, which for
+  SEC-matched entities is the SEC business address (so Bermuda-incorporated Nabors, headquartered in
+  Houston, and Weatherford's US subsidiary get the US factor). `exiobase.csv` is not
+  yet built, so non-US suppliers are unestimated.
+- Tier 1 reads `data/reported/corporate_emissions.csv`: published Scope 1+2 for the exact reporting year,
+  keyed on LEI, with revenue, source URL, and page from the same report. Rows missing any of these are
+  skipped. Scope 2 basis is set by `SE_SCOPE2_BASIS` (default location) and is never substituted.
+- Client spend in `suppliers.csv` is SAMPLE data; attributed tCO2e is not reportable.
 - `data/reported/`, `data/peers/`, and `data/financials/filed_accounts.csv` are header-only templates.
 - Tier 1 facility (EPA GHGRP, EU ETS, Canada GHGRP), Tier 2 activity, and bill-of-lading files are not
   included; the pipeline skips those tiers when the files are absent. Required columns are defined in

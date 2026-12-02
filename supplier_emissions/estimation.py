@@ -1,9 +1,13 @@
+import logging
 from dataclasses import dataclass
 from statistics import median
 
 from .classification import isic_section
 from .common import NameIndex, fnum, read_csv
 from .models import EmissionsEstimate, Tier
+from .reported import load_reported
+
+log = logging.getLogger(__name__)
 
 
 def entity_ids(r):
@@ -22,58 +26,56 @@ def _truthy(v):
 
 
 class ReportedEmissionsSource:
-    """Corporate-level disclosures: CDP (public), CSRD/ESRS E1, sustainability reports, UK SECR,
-    Australia NGER, Japan mandatory reporting, etc. Each regime is ETL'd into one normalized CSV."""
+    """Tier 1: published corporate Scope 1+2, keyed on LEI only (no name matching).
+    Lookup order: matched entity, direct parent, ultimate parent. The first LEI with a row for the
+    exact reporting year wins. Emissions and revenue come from the same row (same entity, same year),
+    so group emissions are never divided by a subsidiary's revenue."""
     tier = Tier.T1
-    PRIORITY = {"cdp": 1, "csrd_esrs_e1": 1, "sustainability_report": 2, "uk_secr": 2,
-                "au_nger": 2, "jp_ghg": 2, "ca_ghgrp_corporate": 3}
+    INTENSITY_RANGE = (0.001, 5.0)   # kg CO2e per USD; outside this, suspect a unit error
 
-    def __init__(self, path):
-        self.idx = NameIndex(read_csv(path), ("entity_name",), ("lei", "company_number", "cik"))
-
-    def _best(self, rows, country=None):
-        if country:
-            rows = [x for x in rows if not x.get("country") or x["country"].upper() == country.upper()]
-        rows = [x for x in rows if fnum(x.get("scope1_t")) is not None]
-        if not rows:
-            return None
-        return max(rows, key=lambda x: (int(x["year"]), _truthy(x.get("verified")),
-                                        -self.PRIORITY.get(x.get("source", ""), 9)))
+    def __init__(self, ref, cfg, path):
+        self.ref, self.cfg = ref, cfg
+        self.rows = load_reported(cfg.reporting_year, cfg.scope2_basis, path=path)
 
     def estimate(self, r):
-        row = self._best(self.idx.lookup(entity_ids(r), entity_names(r)), r.tags.country)
-        if row:
-            return self._to_estimate(row, 1.0, "corporate_disclosure")
-        # Subsidiary without its own report: allocate the group's reported footprint by revenue share.
         e = r.entity
-        if e and not e.is_ultimate_parent and r.financials.revenue_usd:
-            prow = self._best(self.idx.lookup({"lei": e.ultimate_parent_lei}, [e.ultimate_parent_name or ""]))
-            prev = fnum(prow.get("revenue_usd")) if prow else None
-            if prow and prev:
-                share = min(1.0, r.financials.revenue_usd / prev)
-                est = self._to_estimate(prow, share, "parent_disclosure_revenue_allocated")
-                est.method_confidence *= 0.65
-                est.notes.append(f"Allocated {share:.2%} of parent group footprint by revenue share")
-                return est
+        if not e:
+            return None
+        seen = set()
+        for level, lei in (("entity", e.lei), ("direct_parent", e.direct_parent_lei),
+                           ("ultimate_parent", e.ultimate_parent_lei)):
+            if not lei or lei.upper() in seen:
+                continue
+            seen.add(lei.upper())
+            rep = self.rows.get(lei.upper())
+            if rep:
+                return self._to_estimate(r, rep, level)
         return None
 
-    @staticmethod
-    def _to_estimate(row, share, method):
-        s1 = fnum(row["scope1_t"])
-        s2 = fnum(row.get("scope2_market_t"))
-        s2 = s2 if s2 is not None else fnum(row.get("scope2_location_t"))
-        s3 = fnum(row.get("scope3_t"))
-        verified = _truthy(row.get("verified"))
-        conf, notes = (0.95 if verified else 0.85), []
-        if s2 is None:
-            conf -= 0.10
-            notes.append("Scope 2 not disclosed")
+    def _to_estimate(self, r, rep, level):
+        rev_usd = self.ref.to_usd(rep.revenue, rep.revenue_currency, rep.reporting_year)
+        if rev_usd is None:
+            r.log.append(f"T1 row for {rep.lei} not used: no {rep.revenue_currency} FX rate for "
+                         f"{rep.reporting_year}")
+            return None
+        verified = rep.assurance.lower() in ("limited", "reasonable")
+        notes = [f"Reported Scope 1+2 ({rep.scope2_basis}-based Scope 2) for {rep.entity_name} [{level}]",
+                 f"Source: {rep.source_doc}, p. {rep.source_page}",
+                 f"Assurance: {rep.assurance or 'not stated'}; consolidation: {rep.boundary or 'not stated'}"]
+        if level != "entity":
+            notes.append("Group-level figures: attributed as client spend / group revenue x group emissions")
+        k = rep.scope12_tco2e * 1000 / rev_usd
+        lo, hi = self.INTENSITY_RANGE
+        if not lo <= k <= hi:
+            msg = f"CHECK UNITS: implied intensity {k:.4f} kg/USD is outside {lo}-{hi}"
+            notes.append(msg)
+            log.warning("%s (%s): %s", rep.entity_name, rep.lei, msg)
         return EmissionsEstimate(
-            tier=Tier.T1, method=f"{method}:{row.get('source')}", total_t=(s1 + (s2 or 0)) * share,
-            boundary="scope1_2", year=int(row["year"]), scope1_t=s1 * share,
-            scope2_t=s2 * share if s2 is not None else None, scope3_t=s3 * share if s3 is not None else None,
-            verified=verified, method_confidence=conf,
-            sources=[row.get("url") or row.get("source")], notes=notes)
+            tier=Tier.T1, method=f"reported:{level}", total_t=rep.scope12_tco2e, boundary="scope1_2",
+            year=rep.reporting_year, scope1_t=rep.scope1_tco2e, scope2_t=rep.scope2_tco2e,
+            verified=verified, method_confidence=0.95 if verified else 0.85,
+            sources=[rep.source_url], notes=notes, revenue_usd=rev_usd,
+            revenue_source=f"reported with emissions ({rep.source_url})", scope2_basis=rep.scope2_basis)
 
 
 class FacilityEmissionsSource:
@@ -122,109 +124,44 @@ def combine_facility_estimates(ests, tier):
         method_confidence=min(e.method_confidence for e in ests),
         sources=[s for e in ests for s in e.sources], notes=[n for e in ests for n in e.notes])
 
-# ---------------------------------------------------------------- Tier 2 activity models
-
-# (capacity factor, tCO2e per MWh) -- placeholders; replace with IPCC/EIA-derived values per country/technology.
-POWER_DEFAULTS = {"coal": (0.55, 0.95), "lignite": (0.60, 1.10), "gas": (0.45, 0.40), "oil": (0.15, 0.75)}
-
-
-class GEMPowerPlantEstimator:
-    tier = Tier.T2
-
-    def __init__(self, path):
-        self.idx = NameIndex(read_csv(path), ("owner_name", "parent_name"), ("owner_lei",))
-
-    def estimate(self, r):
-        e = r.entity
-        rows = [x for x in self.idx.lookup({"owner_lei": e.lei} if e else {}, entity_names(r))
-                if (x.get("status") or "operating").lower() == "operating"]
-        total, used = 0.0, 0
-        for x in rows:
-            cf, ef = POWER_DEFAULTS.get((x.get("fuel") or "").lower(), (None, None))
-            cap = fnum(x.get("capacity_mw"))
-            if cf is None or not cap:
-                continue
-            cf = fnum(x.get("capacity_factor")) or cf
-            share = fnum(x.get("owner_share"))
-            t = cap * 8760 * cf * ef * (1.0 if share is None else share)
-            total += t
-            used += 1
-            r.tags.facilities.append({"source": "gem", "id": x.get("plant_id"), "name": x.get("plant_name"),
-                                      "country": x.get("country"), "lat": x.get("lat"), "lon": x.get("lon"),
-                                      "co2e_t": t})
-        if not used:
-            return None
-        return EmissionsEstimate(
-            tier=Tier.T2, method="gem_capacity_x_cf_x_ef", total_t=total, boundary="scope1_facilities",
-            scope1_t=total, coverage="partial", method_confidence=0.55, sources=["global_energy_monitor"],
-            notes=[f"{used} operating plants; default capacity factors"])
-
-
-class FMCSATruckingEstimator:
-    tier = Tier.T2
-
-    def __init__(self, path, ref, cfg):
-        self.idx = NameIndex(read_csv(path), ("legal_name", "dba_name"), ("dot_number",))
-        self.ref, self.cfg = ref, cfg
-
-    def estimate(self, r):
-        if r.tags.country and r.tags.country.upper() != "US":
-            return None
-        rows = self.idx.lookup({}, entity_names(r), threshold=94)
-        units = sum(fnum(x.get("power_units")) or 0 for x in rows)
-        kg_per_km = self.ref.defra.get("hgv_diesel_avg_laden_kg_per_km")
-        if units <= 0 or kg_per_km is None:
-            return None
-        km = self.ref.defra.get("hgv_annual_km_per_power_unit", 100_000)
-        t = units * km * kg_per_km / 1000
-        return EmissionsEstimate(
-            tier=Tier.T2, method="fmcsa_power_units_x_km_x_defra", total_t=t, boundary="scope1_facilities",
-            year=self.cfg.reporting_year, scope1_t=t, method_confidence=0.55,
-            sources=["fmcsa_census", "defra_desnz"], notes=[f"{int(units)} power units"])
-
 # ---------------------------------------------------------------- Tier 3
 
 
 class RevenueBasedEstimator:
-    """Revenue x sector/region EEIO factor. Note: EEIO factors are cradle-to-gate (supplier's own
-    emissions plus its upstream), not just Scope 1+2."""
+    """Revenue x sector/region EEIO factor. EEIO factors are cradle-to-gate (supplier's own emissions
+    plus its upstream). USEEIO is used only for US suppliers; EXIOBASE only for regions it covers.
+    A US factor is applied abroad only if SE_ALLOW_US_PROXY=1, and is labeled as a proxy."""
     tier = Tier.T3
 
     def __init__(self, ref, cfg):
         self.ref, self.cfg = ref, cfg
 
-    def _grid_adjust(self, country):
-        g_c, g_us = self.ref.grid.get(country), self.ref.grid.get("US")
-        if not g_c or not g_us:
-            return 1.0
-        return 1 + self.cfg.electricity_share_default * (g_c / g_us - 1)
-
     def intensity_kg_per_usd(self, r, year):
-        """Return (kgCO2e per nominal USD of `year`, factor label, notes)."""
+        """Return (kgCO2e per nominal USD of `year`, factor label, notes), or None if no real factor applies."""
         ind = r.industry
-        if not ind or not ind.isic:
-            return None
         country = (r.tags.country or "").upper()
-        order = ["useeio", "exio"] if country in ("US", "") else ["exio", "useeio"]
+        if not ind or not ind.isic or not country:
+            return None
+        order = ["useeio"] if country == "US" else ["exio"] + (["useeio"] if self.cfg.allow_us_proxy else [])
         for src in order:
             if src == "useeio":
                 hit = self.ref.useeio_factor(ind.naics)
                 if not hit:
                     continue
-                f, base, code = hit
-                k = f * self.ref.deflate_usd(1.0, year, base)   # year-USD -> base-year USD
-                notes = []
-                if country and country != "US":
-                    k *= self._grid_adjust(country)
-                    notes.append("US EEIO factor applied abroad with grid-intensity adjustment")
-                return k, f"useeio:{code}@{base}USD", notes
+                f, base, label = hit
+                d = self.ref.deflate_usd(1.0, year, base)          # year-USD -> base-year USD
+                if d is None:
+                    continue
+                notes = [] if country == "US" else [f"PROXY: US factor applied to {country} supplier, unadjusted"]
+                return f * d, f"useeio:{label}@{base}USD", notes
             hit = self.ref.exio_factor(ind.isic, country)
             if not hit:
                 continue
             f, base, label = hit
-            eur = self.ref.usd_to(self.ref.deflate_usd(1.0, year, base), "EUR", base)
+            d = self.ref.deflate_usd(1.0, year, base)
+            eur = self.ref.usd_to(d, "EUR", base) if d is not None else None
             if eur is not None:
-                return f * eur, f"exiobase:{label}@{base}EUR", []
+                return f * eur, f"exiobase:{label}@{base}EUR", ["EXIOBASE multiplier at basic prices"]
         return None
 
     def estimate(self, r):
@@ -240,7 +177,9 @@ class RevenueBasedEstimator:
             tier=Tier.T3, method=f"revenue_x_eeio:{label}", total_t=fin.revenue_usd * k / 1000,
             boundary="cradle_to_gate", year=year,
             method_confidence=0.35 if fin.revenue_is_estimated else 0.50,
-            sources=[label, fin.revenue_source], notes=notes + [f"revenue basis: {fin.revenue_source}"])
+            sources=[label, fin.revenue_source], notes=notes + [f"revenue basis: {fin.revenue_source}"],
+            revenue_usd=fin.revenue_usd, revenue_source=fin.revenue_source)
+
 
 # ---------------------------------------------------------------- Tier 4
 
@@ -271,7 +210,7 @@ class PeerMedianEstimator:
             e = r.estimate
             if e and e.tier == Tier.T1 and e.boundary == "scope1_2" and r.industry and r.industry.isic:
                 self.peers.append(Peer(r.industry.isic, (r.tags.country or "").upper(), r.tags.size_tier,
-                                       r.financials.revenue_usd, e.total_t))
+                                       e.revenue_usd, e.total_t))
 
     def estimate(self, r):
         if not r.industry or not r.industry.isic:

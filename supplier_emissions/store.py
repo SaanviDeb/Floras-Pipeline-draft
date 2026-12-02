@@ -27,7 +27,7 @@ class ResultStore:
         self.db.execute("INSERT OR REPLACE INTO results VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (
             sid, json.dumps(asdict(r), default=str), tier, total, e.boundary if e else None,
             r.industry.isic if r.industry else None, (r.tags.country or "").upper(), r.tags.size_tier,
-            r.financials.revenue_usd, r.overall_confidence, r.last_checked, r.next_check))
+            (e.revenue_usd if e and e.revenue_usd else r.financials.revenue_usd), r.overall_confidence, r.last_checked, r.next_check))
         self.db.commit()
 
     def due(self, now_iso) -> list[SupplierInput]:

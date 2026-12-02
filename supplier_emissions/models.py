@@ -113,6 +113,9 @@ class EmissionsEstimate:
     method_confidence: float = 0.0
     sources: list = field(default_factory=list)
     notes: list = field(default_factory=list)
+    revenue_usd: Optional[float] = None   # attribution denominator: same entity and year as total_t
+    revenue_source: str = ""
+    scope2_basis: str = ""
 
 
 @dataclass

@@ -4,9 +4,8 @@ from datetime import datetime, timedelta, timezone
 
 from .attribution import SpendAttributor
 from .classification import Crosswalk, IndustryClassifier, intensity_tier, size_tier
-from .estimation import (FacilityEmissionsSource, FMCSATruckingEstimator, GEMPowerPlantEstimator,
-                         PeerMedianEstimator, ReportedEmissionsSource, RevenueBasedEstimator,
-                         SbtiDashboard, combine_facility_estimates)
+from .estimation import (FacilityEmissionsSource, PeerMedianEstimator, ReportedEmissionsSource,
+                         RevenueBasedEstimator, SbtiDashboard, combine_facility_estimates)
 from .financials import FinancialsResolver
 from .http_utils import HttpClient
 from .llm import LLM
@@ -55,7 +54,7 @@ class Pipeline:
         d = cfg.data_dir
         self.cfg = cfg
         self.http = HttpClient(d / ".cache", cfg.sec_user_agent)
-        self.llm = LLM(cfg.anthropic_api_key, cfg.llm_model)
+        self.llm = LLM(cfg.anthropic_api_key if cfg.allow_llm else None, cfg.llm_model)
         self.gleif, self.sec = GleifClient(self.http), SecClient(self.http)
         self.ch = CompaniesHouseClient(self.http, cfg.companies_house_key) if cfg.companies_house_key else None
         self.oc = OpenCorporatesClient(self.http, cfg.opencorporates_token) if cfg.opencorporates_token else None
@@ -65,7 +64,7 @@ class Pipeline:
         self.ref = ReferenceData(d)
         self.financials = FinancialsResolver(self.sec, self.ref, cfg, d)
 
-        self.reported = ReportedEmissionsSource(d / "reported" / "corporate_emissions.csv")
+        self.reported = ReportedEmissionsSource(self.ref, cfg, d / "reported" / "corporate_emissions.csv")
         self.sbti = SbtiDashboard(d / "reported" / "sbti_targets.csv")
         f, a = d / "facilities", d / "activity"
         self.t1_facilities = [
@@ -74,10 +73,7 @@ class Pipeline:
             FacilityEmissionsSource(f / "canada_ghgrp.csv", Tier.T1, "canada_ghgrp", True, 0.80),
         ]
         self.tier2 = [
-            FacilityEmissionsSource(f / "climate_trace.csv", Tier.T2, "climate_trace", False, 0.65),
             FacilityEmissionsSource(f / "eu_mrv.csv", Tier.T2, "eu_mrv", True, 0.70),
-            GEMPowerPlantEstimator(a / "gem_plants.csv"),
-            FMCSATruckingEstimator(a / "fmcsa_census.csv", self.ref, cfg),
         ]
         self.tier3 = RevenueBasedEstimator(self.ref, cfg)
         self.tier4 = PeerMedianEstimator(cfg, d / "peers" / "peer_seed.csv")
@@ -177,6 +173,9 @@ class Pipeline:
             "revenue_usd": f.revenue_usd, "revenue_source": f.revenue_source,
             "tier": e.tier.value if e else ("spend_only" if a and a.attributed_t is not None else ""),
             "year": e.year if e else "", "supplier_total_tco2e": round(e.total_t, 1) if e else "",
+            "boundary": e.boundary if e else "", "scope2_basis": e.scope2_basis if e else "",
+            "denominator_revenue_usd": e.revenue_usd if e and e.revenue_usd else "",
+            "emissions_source": ";".join(str(x) for x in e.sources if x) if e else "",
             "spend_usd": a.spend_usd if a else "", "spend_source": a.spend_source if a else "",
             "spend_modeled": a.is_modeled if a else "",
             "attributed_tco2e": round(a.attributed_t, 2) if a and a.attributed_t is not None else "",
