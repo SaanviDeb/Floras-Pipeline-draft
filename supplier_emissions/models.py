@@ -24,6 +24,7 @@ class SupplierInput:
     employees: Optional[int] = None
     isic_hint: Optional[str] = None
     cik: Optional[str] = None
+    reporting_lei: Optional[str] = None  # client override: LEI of the entity that publishes the report
 
 @dataclass
 class Candidate:
@@ -139,6 +140,7 @@ class SupplierResult:
     estimate: Optional[EmissionsEstimate] = None
     attribution: Optional[Attribution] = None
     sbti: Optional[dict] = None
+    facility_floor: list = field(default_factory=list)   # verified registry Scope 1, latest year, lower bound
     overall_confidence: float = 0.0
     last_checked: Optional[str] = None
     next_check: Optional[str] = None

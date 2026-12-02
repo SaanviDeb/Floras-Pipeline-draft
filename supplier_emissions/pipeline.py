@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from .attribution import SpendAttributor
 from .classification import Crosswalk, IndustryClassifier, intensity_tier, size_tier
 from .estimation import (FacilityEmissionsSource, PeerMedianEstimator, ReportedEmissionsSource,
-                         RevenueBasedEstimator, SbtiDashboard, combine_facility_estimates)
+                         RevenueBasedEstimator, SbtiDashboard)
 from .financials import FinancialsResolver
 from .http_utils import HttpClient
 from .llm import LLM
@@ -66,15 +66,9 @@ class Pipeline:
 
         self.reported = ReportedEmissionsSource(self.ref, cfg, d / "reported" / "corporate_emissions.csv")
         self.sbti = SbtiDashboard(d / "reported" / "sbti_targets.csv")
-        f, a = d / "facilities", d / "activity"
-        self.t1_facilities = [
-            FacilityEmissionsSource(f / "epa_ghgrp.csv", Tier.T1, "epa_ghgrp", True, 0.80),
-            FacilityEmissionsSource(f / "eu_ets.csv", Tier.T1, "eu_ets", True, 0.80),
-            FacilityEmissionsSource(f / "canada_ghgrp.csv", Tier.T1, "canada_ghgrp", True, 0.80),
-        ]
-        self.tier2 = [
-            FacilityEmissionsSource(f / "eu_mrv.csv", Tier.T2, "eu_mrv", True, 0.70),
-        ]
+        # Verified registries: Scope 1 at facilities above thresholds. A lower bound, never an estimate.
+        self.facilities = [FacilityEmissionsSource(d / "facilities" / f"{n}.csv", n)
+                           for n in ("epa_ghgrp", "eu_ets", "canada_ghgrp", "eu_mrv")]
         self.tier3 = RevenueBasedEstimator(self.ref, cfg)
         self.tier4 = PeerMedianEstimator(cfg, d / "peers" / "peer_seed.csv")
         self.attributor = SpendAttributor(cfg, self.http, self.ref, self.sec, self.tier3, d)
@@ -93,11 +87,14 @@ class Pipeline:
                 r.log.append(f"error: {ex}")
                 results.append(r)
         # Tier 4 needs the full peer set, so it runs after every supplier has tried Tiers 1-3.
-        ids = {r.supplier.supplier_id for r in results}
-        self.tier4.set_peers(self.store.peer_rows(ids), results)
+        if self.cfg.allow_peer_median:
+            ids = {r.supplier.supplier_id for r in results}
+            self.tier4.set_peers(self.store.peer_rows(ids), results)
         for r in results:
-            if r.estimate is None:
+            if r.estimate is None and self.cfg.allow_peer_median:
                 r.estimate = self.tier4.estimate(r)
+                if r.estimate:
+                    r.estimate.notes.insert(0, "OPT-IN (SE_ALLOW_PEER_MEDIAN=1): imputed from peers' reported data")
             self._finalize(r)
             self.store.upsert(r)
         return results
@@ -120,21 +117,18 @@ class Pipeline:
         return r
 
     def _estimate(self, r):
-        est = self.reported.estimate(r)                                   # Tier 1: corporate disclosures
+        """Tier is decided by data availability: reported (exact year), else revenue x EEIO.
+        Tier 4 runs later and only if SE_ALLOW_PEER_MEDIAN=1. Registries only add a floor."""
+        est = self.reported.estimate(r) or self.tier3.estimate(r)
+        r.facility_floor = [x for x in (s.floor(r) for s in self.facilities) if x]
         if est:
-            return est
-        est = combine_facility_estimates([s.estimate(r) for s in self.t1_facilities], Tier.T1)
-        if not est:                                                       # Tier 2: activity-based
-            t2 = [e for e in (s.estimate(r) for s in self.tier2) if e]
-            est = max(t2, key=lambda e: e.method_confidence) if t2 else None   # sources overlap: don't sum
-        t3 = self.tier3.estimate(r)
-        if est:
-            if t3 and est.coverage == "partial" and est.total_t < 0.25 * t3.total_t:
-                est.method_confidence *= 0.7
-                est.notes.append(f"Facility total is <25% of revenue-based cross-check "
-                                 f"({t3.total_t:,.0f} t); likely incomplete asset coverage")
-            return est
-        return t3                                                         # Tier 3 (or None -> Tier 4 later)
+            ref_t = est.scope1_t if est.scope1_t is not None else est.total_t
+            for fl in r.facility_floor:
+                if fl["scope1_t"] > ref_t:
+                    est.notes.append(
+                        f"CHECK: {fl['registry']} {fl['year']} verified Scope 1 at {fl['n_facilities']} "
+                        f"facilities ({fl['scope1_t']:,.0f} t) exceeds this {est.year} estimate ({ref_t:,.0f} t)")
+        return est
 
     def _finalize(self, r):
         a = self.attributor.attribute(r)
@@ -181,6 +175,9 @@ class Pipeline:
             "attributed_tco2e": round(a.attributed_t, 2) if a and a.attributed_t is not None else "",
             "overall_confidence": r.overall_confidence,
             "sbti_near_term": (r.sbti or {}).get("near_term", ""),
+            "facility_scope1_floor": "; ".join(f'{x["registry"]} {x["year"]}: {x["scope1_t"]:,.0f} t '
+                                               f'({x["n_facilities"]} facilities)' for x in r.facility_floor),
+            "facility_matched_names": "; ".join(n for x in r.facility_floor for n in x["matched_names"]),
             "notes": " | ".join((e.notes if e else []) + (a.notes if a else []) + r.log),
         }
 

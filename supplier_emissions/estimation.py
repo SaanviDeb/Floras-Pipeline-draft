@@ -27,7 +27,8 @@ def _truthy(v):
 
 class ReportedEmissionsSource:
     """Tier 1: published corporate Scope 1+2, keyed on LEI only (no name matching).
-    Lookup order: matched entity, direct parent, ultimate parent. The first LEI with a row for the
+    Lookup order: client reporting_lei override (suppliers.csv), matched entity, direct parent,
+    ultimate parent. The first LEI with a row for the
     exact reporting year wins. Emissions and revenue come from the same row (same entity, same year),
     so group emissions are never divided by a subsidiary's revenue."""
     tier = Tier.T1
@@ -39,11 +40,12 @@ class ReportedEmissionsSource:
 
     def estimate(self, r):
         e = r.entity
-        if not e:
-            return None
+        chain = [("client_reporting_lei", r.supplier.reporting_lei)]
+        if e:
+            chain += [("entity", e.lei), ("direct_parent", e.direct_parent_lei),
+                      ("ultimate_parent", e.ultimate_parent_lei)]
         seen = set()
-        for level, lei in (("entity", e.lei), ("direct_parent", e.direct_parent_lei),
-                           ("ultimate_parent", e.ultimate_parent_lei)):
+        for level, lei in chain:
             if not lei or lei.upper() in seen:
                 continue
             seen.add(lei.upper())
@@ -78,51 +80,49 @@ class ReportedEmissionsSource:
             revenue_source=f"reported with emissions ({rep.source_url})", scope2_basis=rep.scope2_basis)
 
 
+FACILITY_FIELDS = ["registry", "facility_id", "facility_name", "country", "year", "co2e_t",
+                   "parent_name", "parent_lei", "ownership_share", "source_url"]
+
+
 class FacilityEmissionsSource:
-    """Installation/asset-level datasets aggregated to the owner: EPA GHGRP, EU ETS, Canada GHGRP (Tier 1);
-    Climate TRACE and EU MRV ships (Tier 2)."""
+    """Verified facility registries (EPA GHGRP, EU ETS, Canada GHGRP, EU MRV ships), normalized to
+    data/facilities/<registry>.csv with FACILITY_FIELDS. ownership_share is a fraction (0-1].
 
-    def __init__(self, path, tier, name, verified, base_conf):
-        rows = read_csv(path)
-        self.tier, self.name, self.verified, self.base_conf = tier, name, verified, base_conf
-        self.owner_idx = NameIndex(rows, ("owner_name",), ("owner_lei",))
-        self.parent_idx = NameIndex(rows, ("parent_name",), ("parent_lei",))
+    Covers direct (Scope 1) emissions at facilities above reporting thresholds only, so the company
+    total is a LOWER BOUND, never an estimate. Uses the registry's latest published year, labeled.
+    Rows without an ownership share are skipped, not assumed to be 100%."""
 
-    def estimate(self, r):
+    def __init__(self, path, name):
+        self.name = name
+        self.idx = NameIndex(read_csv(path), ("parent_name",), ("parent_lei",))
+
+    def floor(self, r):
         e = r.entity
-        rows = self.owner_idx.lookup({"owner_lei": e.lei} if e else {}, entity_names(r))
-        if not rows and e and e.is_ultimate_parent:
-            rows = self.parent_idx.lookup({"parent_lei": e.lei}, [e.legal_name])
+        if not e:
+            return None
+        lei = r.supplier.reporting_lei or e.ultimate_parent_lei or e.lei
+        names = [n for n in (e.ultimate_parent_name, e.legal_name, r.supplier.raw_name) if n]
+        rows = [x for x in self.idx.lookup({"parent_lei": lei} if lei else {}, names, threshold=95)
+                if str(x.get("year", "")).isdigit()]
         if not rows:
             return None
         year = max(int(x["year"]) for x in rows)
-        latest = [x for x in rows if int(x["year"]) == year]
-        total = 0.0
-        for x in latest:
-            share = fnum(x.get("ownership_share"))
-            t = (fnum(x.get("co2e_t")) or 0.0) * (1.0 if share is None else share)
-            total += t
-            r.tags.facilities.append({"source": self.name, "id": x.get("facility_id"), "name": x.get("facility_name"),
-                                      "country": x.get("country"), "lat": x.get("lat"), "lon": x.get("lon"),
-                                      "co2e_t": t})
-        return EmissionsEstimate(
-            tier=self.tier, method=f"facility_sum:{self.name}", total_t=total, boundary="scope1_facilities",
-            year=year, scope1_t=total, verified=self.verified, coverage="partial",
-            method_confidence=self.base_conf, sources=[self.name],
-            notes=[f"{len(latest)} assets; covers only assets in this dataset (thresholds apply)"])
-
-
-def combine_facility_estimates(ests, tier):
-    """Tier 1 facility registries cover disjoint jurisdictions (US / EU / CA), so they sum."""
-    ests = [e for e in ests if e]
-    if not ests:
-        return None
-    return EmissionsEstimate(
-        tier=tier, method="facility_sum:" + "+".join(e.method.split(":")[1] for e in ests),
-        total_t=sum(e.total_t for e in ests), boundary="scope1_facilities", year=max(e.year for e in ests),
-        scope1_t=sum(e.total_t for e in ests), verified=all(e.verified for e in ests), coverage="partial",
-        method_confidence=min(e.method_confidence for e in ests),
-        sources=[s for e in ests for s in e.sources], notes=[n for e in ests for n in e.notes])
+        total, used, skipped = 0.0, 0, 0
+        for x in (x for x in rows if int(x["year"]) == year):
+            t, share = fnum(x.get("co2e_t")), fnum(x.get("ownership_share"))
+            if t is None or share is None or not 0 < share <= 1:
+                skipped += 1
+                continue
+            total += t * share
+            used += 1
+            r.tags.facilities.append({"source": self.name, "id": x.get("facility_id"),
+                                      "name": x.get("facility_name"), "country": x.get("country"),
+                                      "year": year, "co2e_t": t * share})
+        if not used:
+            return None
+        return {"registry": self.name, "year": year, "scope1_t": total, "n_facilities": used,
+                "n_skipped_no_share": skipped, "boundary": "scope1_facilities_partial",
+                "matched_names": sorted({x.get("parent_name", "") for x in rows if int(x["year"]) == year})}
 
 # ---------------------------------------------------------------- Tier 3
 

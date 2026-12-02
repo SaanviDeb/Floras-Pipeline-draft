@@ -23,6 +23,8 @@ class Config:
     allow_llm: bool = _flag("SE_ALLOW_LLM")
     # Use a US (USEEIO) factor for a non-US supplier with no regional factor. Off unless SE_ALLOW_US_PROXY=1.
     allow_us_proxy: bool = _flag("SE_ALLOW_US_PROXY")
+    # Tier 4 imputes from other companies' reported data. Off unless SE_ALLOW_PEER_MEDIAN=1.
+    allow_peer_median: bool = _flag("SE_ALLOW_PEER_MEDIAN")
 
     client_name: str | None = os.getenv("SE_CLIENT_NAME")      # used for 10-K / bill-of-lading lookups
     client_agency: str | None = os.getenv("SE_CLIENT_AGENCY")  # US federal agency name, if public-sector client

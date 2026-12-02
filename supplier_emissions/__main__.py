@@ -14,6 +14,7 @@ def load_suppliers(path) -> list[SupplierInput]:
         out.append(SupplierInput(
             isic_hint=(r.get("isic") or "").strip() or None,
             cik=(r.get("cik") or "").strip() or None,
+            reporting_lei=(r.get("reporting_lei") or "").strip().upper() or None,
             supplier_id=r.get("supplier_id") or str(i), raw_name=r["name"].strip(),
             country=(r.get("country") or "").strip().upper() or None, address=r.get("address") or None,
             website=r.get("website") or None, client_spend=fnum(r.get("spend")),
